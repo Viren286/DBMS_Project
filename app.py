@@ -1,5 +1,15 @@
 import streamlit as st
-from utils import get_connection, hash_password, validate_password
+from mysql.connector import IntegrityError
+
+from utils import (
+    get_connection,
+    hash_password,
+    is_legacy_hash,
+    is_valid_email,
+    normalize_email,
+    validate_password,
+    verify_password,
+)
 
 st.set_page_config(page_title="HUSN - Login", layout="centered", page_icon="💪")
 st.title("💪 Welcome to HUSN")
@@ -8,8 +18,8 @@ st.title("💪 Welcome to HUSN")
 if 'logged_in_user_id' in st.session_state:
     st.success(f"Welcome back, {st.session_state.get('user_name', 'User')}! Use the sidebar navigation on the left to access your personalized Dashboard and Workouts.")
     if st.button("Logout"):
-        del st.session_state['logged_in_user_id']
-        del st.session_state['user_name']
+        for key in ('logged_in_user_id', 'user_name', 'is_admin'):
+            st.session_state.pop(key, None)
         st.rerun()
     st.stop()
 
@@ -25,19 +35,30 @@ with tab1:
         if submitted:
             conn = get_connection()
             if conn:
-                cursor = conn.cursor(dictionary=True)
-                pwd_hash = hash_password(pwd)
-                cursor.execute("SELECT user_id, name, is_admin FROM users WHERE email = %s AND password_hash = %s", (email, pwd_hash))
-                user = cursor.fetchone()
-                if user:
-                    st.session_state['logged_in_user_id'] = user['user_id']
-                    st.session_state['user_name'] = user['name']
-                    st.session_state['is_admin'] = bool(user['is_admin'])
-                    st.success("Successfully logged in!")
-                    st.rerun()
-                else:
-                    st.error("Invalid email or password.")
-                conn.close()
+                try:
+                    cursor = conn.cursor(dictionary=True)
+                    cursor.execute(
+                        "SELECT user_id, name, is_admin, password_hash FROM users WHERE email = %s",
+                        (normalize_email(email),),
+                    )
+                    user = cursor.fetchone()
+                    if user and verify_password(pwd, user['password_hash']):
+                        # Upgrade old unsalted SHA-256 hashes on successful login
+                        if is_legacy_hash(user['password_hash']):
+                            cursor.execute(
+                                "UPDATE users SET password_hash = %s WHERE user_id = %s",
+                                (hash_password(pwd), user['user_id']),
+                            )
+                            conn.commit()
+                        st.session_state['logged_in_user_id'] = user['user_id']
+                        st.session_state['user_name'] = user['name']
+                        st.session_state['is_admin'] = bool(user['is_admin'])
+                        st.success("Successfully logged in!")
+                        st.rerun()
+                    else:
+                        st.error("Invalid email or password.")
+                finally:
+                    conn.close()
 
 with tab2:
     st.subheader("Create a new account")
@@ -55,26 +76,31 @@ with tab2:
 
     if st.button("Register"):
         is_valid, msg = validate_password(r_pwd)
-        if not is_valid:
+        if not (r_name.strip() and r_email.strip() and r_location.strip()):
+            st.warning("Please fill all fields before registering.")
+        elif not is_valid_email(r_email):
+            st.error("Please enter a valid email address.")
+        elif not is_valid:
             st.error(msg)
-        elif r_name and r_email and r_location:
+        else:
             conn = get_connection()
             if conn:
-                cursor = conn.cursor()
-                pwd_hash = hash_password(r_pwd)
                 try:
+                    cursor = conn.cursor()
                     cursor.execute("""
                         INSERT INTO users (name, email, password_hash, age, gender, height, weight, location)
                         VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    """, (r_name, r_email, pwd_hash, int(r_age), r_gender, float(r_height), float(r_weight), r_location))
+                    """, (r_name.strip(), normalize_email(r_email), hash_password(r_pwd), int(r_age),
+                          r_gender, float(r_height), float(r_weight), r_location.strip()))
                     conn.commit()
                     st.session_state['logged_in_user_id'] = cursor.lastrowid
-                    st.session_state['user_name'] = r_name
+                    st.session_state['user_name'] = r_name.strip()
                     st.session_state['is_admin'] = False
-                    st.success(f"Welcome {r_name}! You are now logged in.")
+                    st.success(f"Welcome {r_name.strip()}! You are now logged in.")
                     st.rerun()
+                except IntegrityError:
+                    st.error("An account with this email already exists. Try logging in.")
                 except Exception as e:
-                    st.error(f"Registration failed: {e}. Email might already be taken.")
-                conn.close()
-        else:
-            st.warning("Please fill all fields before registering.")
+                    st.error(f"Registration failed: {e}")
+                finally:
+                    conn.close()
